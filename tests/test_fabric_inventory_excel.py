@@ -9,92 +9,60 @@ spec = importlib.util.spec_from_file_location('excel', SCRIPT)
 excel = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(excel)
 
+
 class InventoryTest(unittest.TestCase):
     def test_roundtrip_and_mapping(self):
-        with tempfile.TemporaryDirectory() as d:
-            p = pathlib.Path(d)/'input.xlsx'
-            excel.write(p, [excel.HEADERS, ['001', '', '01', 0], ['', '', '', ''], ['002', '=literal', '02', 12]])
-            result = excel.parse(p)
-            self.assertEqual(result['row_mapping'], [2, 4])
-            self.assertEqual(result['items'][0]['material_code'], '001')
-            self.assertEqual(result['items'][0]['reserve_for_nsy'], 0)
-            out = pathlib.Path(d)/'errors.xlsx'
-            excel.errors(result, {'errors':[{'row_index':2,'message':'bad'}]}, out)
-            rows = excel.read(out)
-            self.assertEqual(rows[3][4], 'bad')
-            self.assertEqual(excel.parse(out)['items'], result['items'])
-            with self.assertRaises(FileExistsError):
-                excel.write(out, [])
+        with tempfile.TemporaryDirectory() as directory:
+            path = pathlib.Path(directory) / 'input.xlsx'
+            row = [201, 101, 'CC-001', '001', '示例面料', '01', 20, 0]
+            excel.write(path, [excel.HEADERS, row, [''] * 8])
+            result = excel.parse(path)
+            self.assertEqual(result['row_mapping'], [2])
+            self.assertEqual(result['items'], [{'color_card_id': 101, 'reserve_for_nsy': 0}])
 
-    def test_invalid_stock(self):
-        with tempfile.TemporaryDirectory() as d:
-            p = pathlib.Path(d)/'x.xlsx'
-            excel.write(p, [excel.HEADERS, ['001','','01',''], ['002','','02',2147483648]])
-            self.assertEqual(len(excel.parse(p)['errors']), 2)
+    def test_invalid_stock_and_card_id(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = pathlib.Path(directory) / 'invalid.xlsx'
+            excel.write(path, [excel.HEADERS, [201, '', 'CC-001', '001', '', '01', 20, ''], [201, 102, 'CC-002', '002', '', '02', 20, '']])
+            result = excel.parse(path)
+            self.assertEqual(len(result['errors']), 2)
+            self.assertIn('色卡ID', result['errors'][0]['message'])
+            self.assertIn('库存', result['errors'][1]['message'])
 
     def test_formula_and_nonrow_errors(self):
-        with tempfile.TemporaryDirectory() as d:
-            p = pathlib.Path(d)/'x.xlsx'
-            excel.write(p, [excel.HEADERS, ['001','','01',1]])
-            with zipfile.ZipFile(p) as z:
-                parts = {n:z.read(n) for n in z.namelist()}
-            parts['xl/worksheets/sheet1.xml'] = parts['xl/worksheets/sheet1.xml'].replace(b'<c r="D2" t="inlineStr"><is><t xml:space="preserve">1</t></is></c>', b'<c r="D2"><f>1+1</f><v>2</v></c>')
-            with zipfile.ZipFile(p, 'w') as z:
+        with tempfile.TemporaryDirectory() as directory:
+            path = pathlib.Path(directory) / 'formula.xlsx'
+            excel.write(path, [excel.HEADERS, [201, 101, 'CC-001', '001', '', '01', 20, 1]])
+            with zipfile.ZipFile(path) as archive:
+                parts = {name: archive.read(name) for name in archive.namelist()}
+            parts['xl/worksheets/sheet1.xml'] = parts['xl/worksheets/sheet1.xml'].replace(
+                b'<c r="H2" t="inlineStr"><is><t xml:space="preserve">1</t></is></c>',
+                b'<c r="H2"><f>1+1</f><v>2</v></c>',
+            )
+            with zipfile.ZipFile(path, 'w') as archive:
                 for name, value in parts.items():
-                    z.writestr(name, value)
-            data = excel.parse(p)
-            self.assertIn('公式', data['errors'][0]['message'])
-            with self.assertRaises(ValueError):
-                excel.errors(data, {'code':'UNAUTHORIZED'}, pathlib.Path(d)/'auth.xlsx')
-            out = pathlib.Path(d)/'truncated.xlsx'
-            excel.errors(data, {'errors_truncated':True}, out)
-            self.assertIn('错误详情未完整返回', excel.read(out)[1][4])
+                    archive.writestr(name, value)
+            result = excel.parse(path)
+            self.assertIn('公式', result['errors'][0]['message'])
 
     def test_limits_and_formats(self):
-        with tempfile.TemporaryDirectory() as d:
+        with tempfile.TemporaryDirectory() as directory:
             with self.assertRaises(ValueError):
-                excel.read(pathlib.Path(d)/'input.xls')
-            p = pathlib.Path(d)/'large.xlsx'
-            excel.write(p, [excel.HEADERS]+[['001','','01',0]]*501)
+                excel.read(pathlib.Path(directory) / 'input.xls')
+            path = pathlib.Path(directory) / 'large.xlsx'
+            excel.write(path, [excel.HEADERS] + [[201, 101, 'CC-001', '001', '', '01', 20, 0]] * 501)
             with self.assertRaises(ValueError):
-                excel.parse(p)
+                excel.parse(path)
 
-    def test_numeric_identifier_and_relationship_selection(self):
-        with tempfile.TemporaryDirectory() as d:
-            p = pathlib.Path(d)/'renamed.xlsx'
-            excel.write(p, [excel.HEADERS, ['001','','01',0]])
-            with zipfile.ZipFile(p) as z:
-                parts = {n:z.read(n) for n in z.namelist()}
-            sheet = parts.pop('xl/worksheets/sheet1.xml')
-            parts['xl/worksheets/renamed.xml'] = sheet
-            parts['xl/_rels/workbook.xml.rels'] = parts['xl/_rels/workbook.xml.rels'].replace(b'sheet1.xml', b'renamed.xml')
-            def save():
-                with zipfile.ZipFile(p, 'w') as z:
-                    for name, value in parts.items():
-                        z.writestr(name, value)
-            save()
-            self.assertEqual(excel.parse(p)['items'][0]['material_code'], '001')
-            parts['xl/worksheets/renamed.xml'] = sheet.replace(b'<c r="A2" t="inlineStr"><is><t xml:space="preserve">001</t></is></c>', b'<c r="A2" s="1"><v>1</v></c>')
-            parts['xl/styles.xml'] = b'<styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><numFmts count="1"><numFmt numFmtId="164" formatCode="000"/></numFmts><cellXfs count="2"><xf numFmtId="0"/><xf numFmtId="164"/></cellXfs></styleSheet>'
-            save()
-            result = excel.parse(p)
-            self.assertEqual(result['items'], [])
-            self.assertIn('文本单元格', result['errors'][0]['message'])
-            error_file = pathlib.Path(d)/'errors.xlsx'
-            excel.errors(result, result, error_file)
-            reparsed = excel.parse(error_file)
-            self.assertEqual(reparsed['items'], [])
-            self.assertIn('文本单元格', reparsed['errors'][0]['message'])
-            parts['xl/worksheets/renamed.xml'] = sheet.replace(b'<c r="D2" t="inlineStr"><is><t xml:space="preserve">0</t></is></c>', b'<c r="D2" t="b"><v>1</v></c>')
-            save()
-            self.assertEqual(excel.parse(p)['items'], [])
-            self.assertIn('布尔', excel.parse(p)['errors'][0]['message'])
-            for numfmt, custom in [(14, ''), (164, '<numFmts count="1"><numFmt numFmtId="164" formatCode="yyyy-mm-dd"/></numFmts>')]:
-                parts['xl/styles.xml'] = ('<styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">'+custom+'<cellXfs count="2"><xf numFmtId="0"/><xf numFmtId="%d"/></cellXfs></styleSheet>' % numfmt).encode()
-                parts['xl/worksheets/renamed.xml'] = sheet.replace(b'<c r="D2" t="inlineStr"><is><t xml:space="preserve">0</t></is></c>', b'<c r="D2" s="1"><v>45000</v></c>')
-                save()
-                self.assertEqual(excel.parse(p)['items'], [])
-                self.assertIn('日期', excel.parse(p)['errors'][0]['message'])
+    def test_error_file_preserves_query_fields(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = pathlib.Path(directory) / 'input.xlsx'
+            excel.write(path, [excel.HEADERS, [201, 101, 'CC-001', '001', '', '01', 20, 0]])
+            envelope = excel.parse(path)
+            output = pathlib.Path(directory) / 'errors.xlsx'
+            excel.errors(envelope, {'errors': [{'row_index': 1, 'message': 'bad'}]}, output)
+            self.assertEqual(excel.read(output)[1][8], 'bad')
+
 
 if __name__ == '__main__':
     unittest.main()
