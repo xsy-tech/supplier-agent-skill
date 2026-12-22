@@ -10,8 +10,8 @@ import zipfile
 import xml.etree.ElementTree as ET
 from xml.sax.saxutils import escape
 
-HEADERS = ['面料编码', '面料名称', '色号', '公司专属成品库存']
-FIELDS = ['material_code', 'material_name', 'color_number', 'reserve_for_nsy']
+HEADERS = ['供应商面料信息ID', '色卡ID', '色卡编号', '面料编码', '面料名称', '色号', '安全库存', '公司专属成品库存']
+FIELDS = ['material_supplier_info_id', 'color_card_id', 'color_card_no', 'material_code', 'material_name', 'color_number', 'safety_stock', 'reserve_for_nsy']
 NS = '{http://schemas.openxmlformats.org/spreadsheetml/2006/main}'
 LIMIT = 16 * 1024 * 1024
 
@@ -63,11 +63,11 @@ def read(path):
             if n > 10000 or n < 1:
                 raise ValueError('Worksheet row limit')
             while len(rows) < n:
-                rows.append(['']*5)
+                rows.append(['']*9)
             for c in row.findall(NS+'c'):
                 ref = c.attrib.get('r', '')
                 m = re.fullmatch(r'([A-Z]+)[0-9]+', ref)
-                if not m or m[1] not in 'ABCDE' or len(m[1]) != 1:
+                if not m or len(m[1]) != 1 or m[1] not in 'ABCDEFGHI':
                     raise ValueError('Unexpected worksheet column')
                 idx = ord(m[1])-65
                 if c.find(NS+'f') is not None:
@@ -79,9 +79,7 @@ def read(path):
                     value = strings[int(value)]
                 elif typ == 'inlineStr':
                     value = ''.join(c.find(NS+'is').itertext())
-                elif idx in (0, 2) and value != '':
-                    value = {'nontext': value, 'type': typ or 'n'}
-                elif idx == 3 and (typ in ('b', 'e', 'd') or (typ in (None, 'n') and int(c.attrib.get('s', '0')) in date_styles)):
+                elif idx in (1, 7) and (typ in ('b', 'e', 'd') or (typ in (None, 'n') and int(c.attrib.get('s', '0')) in date_styles)):
                     value = {'nontext': value, 'type': typ or 'n', 'date_style': typ in (None, 'n')}
                 rows[n-1][idx] = value
         return rows
@@ -114,32 +112,29 @@ def write(path, rows):
 
 def parse(path):
     rows = read(path)
-    if not rows or rows[0][:4] != HEADERS or rows[0][4:] not in ([], [''], ['错误原因']):
-        raise ValueError('模板须为固定四列或追加错误原因的五列')
-    result = {'items': [], 'row_mapping': [], 'raw_rows': [r[:4] for r in rows[1:]], 'errors': []}
+    if not rows or rows[0][:8] != HEADERS or rows[0][8] not in ('', '错误原因'):
+        raise ValueError('请使用包含查询字段的新模板')
+    result = {'items': [], 'row_mapping': [], 'raw_rows': [r[:8] for r in rows[1:]], 'errors': []}
     for n, row in enumerate(rows[1:], 2):
-        row = row[:4]
+        row = row[:8]
         if all(v == '' for v in row):
             continue
         reasons = []
         if any(isinstance(v, dict) and 'formula' in v for v in row):
             reasons.append('不接受公式输入；请粘贴为值')
-        if any(isinstance(row[i], dict) and 'nontext' in row[i] for i in (0, 2)):
-            reasons.append('面料编码和色号必须为文本单元格；请按实际编码重新输入为文本，避免前导零丢失')
-        if not row[0] or not row[2]:
-            reasons.append('面料编码和色号必填')
-        stock = str(row[3])
-        if isinstance(row[3], dict) and 'nontext' in row[3]:
+        card_id = str(row[1])
+        if not re.fullmatch(r'[0-9]+', card_id) or len(card_id) > 10 or not 1 <= int(card_id) <= 2147483647:
+            reasons.append('色卡ID须为正 int32 整数')
+        stock = str(row[7])
+        if isinstance(row[7], dict) and 'nontext' in row[7]:
             reasons.append('库存不接受布尔、错误或日期单元格；请输入整数')
         if not re.fullmatch(r'[0-9]+', stock) or len(stock) > 10 or int(stock) > 2147483647:
             reasons.append('目标库存须为非负 int32 整数，空值不是0')
         if reasons:
             result['errors'].append({'excel_row': n, 'message': '；'.join(reasons)})
             continue
-        item = dict(zip(FIELDS, row))
+        item = {'color_card_id': int(card_id), 'reserve_for_nsy': int(stock)}
         item['reserve_for_nsy'] = int(stock)
-        if not str(item['material_name']).strip():
-            item['material_name'] = ''
         result['items'].append(item)
         result['row_mapping'].append(n)
     if not 1 <= len(result['row_mapping']) + len(result['errors']) <= 500:
